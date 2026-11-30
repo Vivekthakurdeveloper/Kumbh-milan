@@ -88,6 +88,26 @@ class MfaLoginChallenge(CreatedAtMixin, Base):
     client_ip: Mapped[str | None] = mapped_column(String(64))
 
 
+class MfaRecoveryCode(CreatedAtMixin, Base):
+    """
+    One single-use backup code for an account with MFA. Only a salted SHA-256 of the code is stored; the
+    plaintext is shown once, when MFA is confirmed. Deleted when MFA is disabled or reset.
+    """
+
+    __tablename__ = "mfa_recovery_codes"
+    __table_args__ = (
+        UniqueConstraint("user_id", "code_hash", name="uq_mfa_recovery_codes_user_code_hash"),
+        Index("ix_mfa_recovery_codes_user_unused", "user_id", "used_at"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    code_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class PasswordResetToken(CreatedAtMixin, Base):
     """
     A one-time code sent to a user by email or SMS. Only a keyed hash of the code is stored. A code stops

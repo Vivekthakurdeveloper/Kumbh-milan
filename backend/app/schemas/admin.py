@@ -77,6 +77,7 @@ class UserRead(ReadModel):
     police_badge_number: str | None
     station_id: uuid.UUID | None
     is_active: bool
+    mfa_enabled: bool = Field(False, description="True when this account signs in with an authenticator code")
     last_login_at: datetime | None
     created_at: datetime
     updated_at: datetime

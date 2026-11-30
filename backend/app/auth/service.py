@@ -20,6 +20,7 @@ from app.auth.passwords import (
 )
 from app.auth.tokens import (
     create_access_token,
+    create_mfa_setup_token,
     hash_token,
     new_mfa_challenge_token,
     new_refresh_token,
@@ -57,6 +58,14 @@ class MfaChallenge:
     expires_in: int
 
 
+@dataclass(frozen=True)
+class MfaSetupRequired:
+    """Returned by login when policy requires MFA and the account has none yet. No session exists."""
+
+    setup_token: str
+    expires_in: int
+
+
 def _issue(db: Session, user: User, session: RefreshToken) -> TokenPair:
     refresh, refresh_hash = new_refresh_token(session.id)
     session.previous_token_hash = session.token_hash if session.token_hash else None
@@ -67,7 +76,7 @@ def _issue(db: Session, user: User, session: RefreshToken) -> TokenPair:
     return TokenPair(access_token=access, refresh_token=refresh, expires_in=expires_in)
 
 
-def _is_locked_out(db: Session, username: str) -> bool:
+def _recent_failures(db: Session, username: str) -> int:
     settings = get_settings()
     window_start = utcnow() - timedelta(minutes=settings.login_lockout_minutes)
     last_success = db.scalar(
@@ -83,7 +92,22 @@ def _is_locked_out(db: Session, username: str) -> bool:
             LoginAttempt.created_at > since,
         )
     )
-    return (failures or 0) >= settings.login_max_failures
+    return failures or 0
+
+
+def _is_locked_out(db: Session, username: str) -> bool:
+    return _recent_failures(db, username) >= get_settings().login_max_failures
+
+
+def _audit_lockout_if_reached(db: Session, username: str, user_id: uuid.UUID | None, *, stage: str) -> None:
+    """Called after a failed attempt is added. Records ACCOUNT_LOCKED once, on the attempt that trips the limit."""
+    db.flush()
+    settings = get_settings()
+    if _recent_failures(db, username) == settings.login_max_failures:
+        record_audit(
+            db, action=AuditAction.ACCOUNT_LOCKED, entity_type="user", actor_user_id=None, entity_id=user_id,
+            after={"username": username, "stage": stage, "lockout_minutes": settings.login_lockout_minutes},
+        )
 
 
 def _normalise_login_username(username: str) -> str:
@@ -114,7 +138,9 @@ def _login_username_candidates(username: str) -> tuple[str, list[str]]:
     return lockout_key, candidates
 
 
-def login(db: Session, *, username: str, password: str, user_agent: str | None) -> TokenPair | MfaChallenge:
+def login(
+    db: Session, *, username: str, password: str, user_agent: str | None
+) -> TokenPair | MfaChallenge | MfaSetupRequired:
     username, candidates = _login_username_candidates(username)
     ip = client_ip_var.get()
     if _is_locked_out(db, username):
@@ -142,18 +168,31 @@ def login(db: Session, *, username: str, password: str, user_agent: str | None) 
             entity_id=user.id if user else None,
             after={"username": username, "reason": "inactive" if user and password_ok else "bad_credentials"},
         )
+        _audit_lockout_if_reached(db, username, user.id if user else None, stage="password")
         db.commit()
         AUTH_FAILURES.labels("bad_credentials").inc()
         raise Unauthenticated(INVALID_CREDENTIALS, code="invalid_credentials")
 
     if needs_rehash(user.password_hash):
         user.password_hash = hash_password(password)
-    if user.totp_enabled:
+    is_staff = Role(user.role) is not Role.PUBLIC
+    if user.totp_enabled and is_staff:
         # The password alone is not enough: no session exists until verify_mfa_login succeeds, and the
         # successful LoginAttempt is recorded only then, so earlier failures still count toward lockout.
         challenge = _issue_mfa_challenge(db, user, login_key=username)
         db.commit()
         return challenge
+    if is_staff and not user.totp_enabled and mfa.mfa_required_for(user):
+        # Policy says this role needs MFA and there is none yet. The password was right, so lockout resets, but
+        # no session is issued: the limited token only opens POST /auth/mfa/enroll and /auth/mfa/confirm.
+        token, expires_in = create_mfa_setup_token(user_id=user.id, token_version=user.token_version)
+        db.add(LoginAttempt(username=username, client_ip=ip, succeeded=True))
+        record_audit(
+            db, action=AuditAction.MFA_SETUP_REQUIRED, entity_type="user", actor_user_id=user.id, entity_id=user.id,
+            after={"role": Role(user.role)},
+        )
+        db.commit()
+        return MfaSetupRequired(setup_token=token, expires_in=expires_in)
     pair = _create_session(db, user, user_agent=user_agent)
     db.add(LoginAttempt(username=username, client_ip=ip, succeeded=True))
     record_audit(db, action=AuditAction.LOGIN_SUCCEEDED, entity_type="user", actor_user_id=user.id, entity_id=user.id)
@@ -187,11 +226,14 @@ def _consume(challenge: MfaLoginChallenge, reason: str) -> None:
     challenge.consumed_at, challenge.consumed_reason = utcnow(), reason
 
 
-def verify_mfa_login(db: Session, *, challenge_token: str, code: str, user_agent: str | None) -> TokenPair:
+def verify_mfa_login(
+    db: Session, *, challenge_token: str, code: str | None, recovery_code: str | None = None, user_agent: str | None
+) -> TokenPair:
     """
     Second login step. The challenge row and the user row are locked, so concurrent requests with the same
     challenge (or the same code on two challenges) cannot both succeed. A code's time step is remembered and
-    never accepted twice. Wrong codes count toward the per-challenge limit and the account lockout.
+    never accepted twice; a recovery code works once. Wrong codes count toward the per-challenge limit and the
+    account lockout.
     """
     settings = get_settings()
     challenge_id = parse_mfa_challenge_token(challenge_token)
@@ -217,6 +259,7 @@ def verify_mfa_login(db: Session, *, challenge_token: str, code: str, user_agent
         user is None
         or not user.is_active
         or not user.totp_enabled
+        or Role(user.role) is Role.PUBLIC
         or user.token_version != challenge.token_version
     ):
         _consume(challenge, "invalidated")
@@ -231,22 +274,30 @@ def verify_mfa_login(db: Session, *, challenge_token: str, code: str, user_agent
             "Too many failed sign-in attempts. Try again later.", code="account_temporarily_locked"
         )
 
-    try:
-        secret = mfa.user_secret(user)
-    except Exception as exc:  # noqa: BLE001 - an unreadable secret must fail closed without leaking details
-        logger.error("MFA secret unreadable", extra={"user_id": str(user.id), "error": type(exc).__name__})
-        raise ServiceUnavailable(
-            "Two-step sign-in is temporarily unavailable. Contact an administrator.", code="mfa_unavailable"
-        ) from exc
-    step = mfa.match_totp_step(secret, code)
-    replayed = step is not None and user.totp_last_used_step is not None and step <= user.totp_last_used_step
-    if step is None or replayed:
+    step: int | None = None
+    if recovery_code is not None:
+        valid = mfa.consume_recovery_code(db, user, recovery_code)
+        failure_reason = "wrong_recovery_code"
+    else:
+        try:
+            secret = mfa.user_secret(user)
+        except Exception as exc:  # noqa: BLE001 - an unreadable secret must fail closed without leaking details
+            logger.error("MFA secret unreadable", extra={"user_id": str(user.id), "error": type(exc).__name__})
+            raise ServiceUnavailable(
+                "Two-step sign-in is temporarily unavailable. Contact an administrator.", code="mfa_unavailable"
+            ) from exc
+        step = mfa.match_totp_step(secret, code or "")
+        replayed = step is not None and user.totp_last_used_step is not None and step <= user.totp_last_used_step
+        valid = step is not None and not replayed
+        failure_reason = "replayed" if replayed else "wrong_code"
+    if not valid:
         challenge.attempts += 1
         db.add(LoginAttempt(username=challenge.login_key, client_ip=client_ip_var.get(), succeeded=False))
         record_audit(
             db, action=AuditAction.MFA_LOGIN_FAILED, entity_type="user", actor_user_id=None, entity_id=user.id,
-            after={"challenge_id": challenge.id, "attempt": challenge.attempts, "reason": "replayed" if replayed else "wrong_code"},
+            after={"challenge_id": challenge.id, "attempt": challenge.attempts, "reason": failure_reason},
         )
+        _audit_lockout_if_reached(db, challenge.login_key, user.id, stage="mfa")
         AUTH_FAILURES.labels("mfa_code_invalid").inc()
         if challenge.attempts >= settings.mfa_login_max_attempts:
             _consume(challenge, "too_many_attempts")
@@ -259,15 +310,36 @@ def verify_mfa_login(db: Session, *, challenge_token: str, code: str, user_agent
         db.commit()
         raise Unauthenticated("The authentication code is incorrect", code="mfa_code_invalid")
 
-    user.totp_last_used_step = step
+    method = "totp"
+    if recovery_code is not None:
+        method = "recovery_code"
+        record_audit(
+            db, action=AuditAction.MFA_RECOVERY_CODE_USED, entity_type="user", actor_user_id=user.id,
+            entity_id=user.id, after={"challenge_id": challenge.id, "remaining": mfa.remaining_recovery_codes(db, user)},
+        )
+    else:
+        user.totp_last_used_step = step
     _consume(challenge, "used")
     pair = _create_session(db, user, user_agent=user_agent)
     db.add(LoginAttempt(username=challenge.login_key, client_ip=client_ip_var.get(), succeeded=True))
     record_audit(
         db, action=AuditAction.LOGIN_SUCCEEDED, entity_type="user", actor_user_id=user.id, entity_id=user.id,
-        after={"mfa": "totp"},
+        after={"mfa": method},
     )
     db.commit()
+    return pair
+
+
+def open_session_after_mfa_setup(db: Session, user: User, *, user_agent: str | None) -> TokenPair:
+    """
+    Signs in a user who has just finished mandatory MFA setup with their limited token, so they are not made to
+    wait for the next authenticator code. The caller commits. Never used for any other flow.
+    """
+    pair = _create_session(db, user, user_agent=user_agent)
+    record_audit(
+        db, action=AuditAction.LOGIN_SUCCEEDED, entity_type="user", actor_user_id=user.id, entity_id=user.id,
+        after={"mfa": "totp", "via": "mfa_setup"},
+    )
     return pair
 
 

@@ -327,6 +327,20 @@ class Settings(BaseSettings):
     mfa_login_max_attempts: int = Field(
         5, ge=1, le=10, description="Wrong authenticator codes before a login challenge is burned"
     )
+    mfa_issuer: str = Field(
+        "KumbhSetu", min_length=1, max_length=64, description="Issuer shown in the authenticator app (otpauth_uri)"
+    )
+    mfa_required_roles: str = Field(
+        "ADMIN,POLICE_OFFICER,HELP_DESK_OPERATOR",
+        description=(
+            "Comma-separated staff roles that must have MFA. Only enforced when MFA_MODE=totp. A listed user "
+            "without MFA gets mfa_setup_required at login. PUBLIC can never be listed."
+        ),
+    )
+    mfa_setup_token_ttl_seconds: int = Field(
+        900, ge=60, le=3600, description="Lifetime of the limited token that only allows MFA enroll and confirm"
+    )
+    mfa_recovery_code_count: int = Field(10, ge=4, le=20, description="Recovery codes issued when MFA is enabled")
 
     assistant_provider: Literal["disabled", "faq", "llm"] = Field(
         "faq",
@@ -368,6 +382,24 @@ class Settings(BaseSettings):
                     Fernet(key.encode())
                 except ValueError as exc:
                     raise ValueError(f"{name}_PREVIOUS_KEYS contains an invalid Fernet key") from exc
+
+    @property
+    def mfa_required_role_set(self) -> frozenset[str]:
+        """Roles that must use MFA. Empty unless MFA_MODE=totp, because enrollment is impossible otherwise."""
+        if self.mfa_mode != "totp":
+            return frozenset()
+        return frozenset(part.strip().upper() for part in self.mfa_required_roles.split(",") if part.strip())
+
+    @model_validator(mode="after")
+    def _validate_mfa_required_roles(self) -> "Settings":
+        allowed = {"ADMIN", "POLICE_OFFICER", "HELP_DESK_OPERATOR"}
+        listed = {part.strip().upper() for part in self.mfa_required_roles.split(",") if part.strip()}
+        unknown = listed - allowed
+        if unknown:
+            raise ValueError(
+                f"MFA_REQUIRED_ROLES has unsupported roles {sorted(unknown)}; use any of {sorted(allowed)}"
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_production_secrets(self) -> "Settings":

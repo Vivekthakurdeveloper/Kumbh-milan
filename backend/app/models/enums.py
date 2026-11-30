@@ -281,6 +281,7 @@ class StaffNotificationKind(StrEnum):
     GRIEVANCE_ESCALATED = "GRIEVANCE_ESCALATED"
     REPORT_READY = "REPORT_READY"
     CHAT_HANDOFF = "CHAT_HANDOFF"
+    MFA_RESET = "MFA_RESET"
 
 
 class AssignmentRequestStatus(StrEnum):

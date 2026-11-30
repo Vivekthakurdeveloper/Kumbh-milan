@@ -183,6 +183,22 @@ def reset_password(db: Session, actor: User, user_id: uuid.UUID, new_password: s
     db.commit()
 
 
+def reset_mfa(db: Session, actor: User, user_id: uuid.UUID) -> None:
+    """Admin recovery for staff who lost their authenticator. Clears MFA and signs the user out everywhere."""
+    require_permission(actor, Permission.USER_MANAGE)
+    from app.auth.mfa import admin_reset_mfa, require_step_up
+
+    require_step_up(actor)
+    if user_id == actor.id:
+        raise Forbidden("Use POST /auth/mfa/disable to change your own MFA", code="mfa_reset_self")
+    user = db.get(User, user_id, with_for_update=True)
+    if user is None:
+        raise NotFound("User not found", code="user_not_found")
+    admin_reset_mfa(db, actor, user)
+    revoke_all_sessions(db, user, "mfa_reset")
+    db.commit()
+
+
 def list_assignable_officers(db: Session, actor: User, station_id: uuid.UUID | None) -> list[User]:
     require_permission(actor, Permission.USER_LIST_ASSIGNABLE)
     if Role(actor.role) is not Role.ADMIN:

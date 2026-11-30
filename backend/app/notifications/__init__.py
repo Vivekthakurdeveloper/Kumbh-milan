@@ -328,7 +328,8 @@ class AwsSnsProvider:
     enabled = True
 
     def __init__(self) -> None:
-        # Not checked here: a missing DLT id must fail each send (logged, nothing transmitted), not the request.
+        # A half-configured DLT identity fails the send. With no DLT identity at all, the message
+        # still goes out on the international route so a demo can deliver a code before TRAI registration.
         settings = get_settings()
         self.entity_id = settings.aws_sns_entity_id or ""
         self.sender_id = settings.aws_sns_sender_id or ""
@@ -374,17 +375,21 @@ class AwsSnsProvider:
 
         if channel is not NotificationChannel.SMS:
             raise ProviderError(f"AWS SNS adapter does not support {channel}", permanent=True)
-        if not self.entity_id or not self.sender_id:
-            raise ProviderError("AWS_SNS_ENTITY_ID and AWS_SNS_SENDER_ID are not configured", permanent=True)
         template_id = self._template_id(template, locale)
-        if not template_id:
+        dlt_ready = bool(self.entity_id and self.sender_id and template_id)
+        if (self.entity_id or self.sender_id or template_id) and not dlt_ready:
+            if not self.entity_id or not self.sender_id:
+                raise ProviderError("AWS_SNS_ENTITY_ID and AWS_SNS_SENDER_ID are not configured", permanent=True)
             raise ProviderError("AWS SNS DLT template id is not configured for this message", permanent=True)
         attributes = {
             "AWS.SNS.SMS.SMSType": {"DataType": "String", "StringValue": self.sms_type},
-            "AWS.SNS.SMS.SenderID": {"DataType": "String", "StringValue": self.sender_id},
-            "AWS.MM.SMS.EntityId": {"DataType": "String", "StringValue": self.entity_id},
-            "AWS.MM.SMS.TemplateId": {"DataType": "String", "StringValue": template_id},
         }
+        if dlt_ready:
+            attributes["AWS.SNS.SMS.SenderID"] = {"DataType": "String", "StringValue": self.sender_id}
+            attributes["AWS.MM.SMS.EntityId"] = {"DataType": "String", "StringValue": self.entity_id}
+            attributes["AWS.MM.SMS.TemplateId"] = {"DataType": "String", "StringValue": template_id}
+        else:
+            logger.warning("SMS has no DLT registration; sending on the international route")
         try:
             response = self._sns().publish(PhoneNumber=to, Message=body, MessageAttributes=attributes)
         except NoCredentialsError as exc:

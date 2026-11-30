@@ -119,3 +119,15 @@ def reset_password(
 ) -> None:
     """Admin only. Sets a new password and revokes every session for the user."""
     admin_service.reset_password(db, principal.user, user_id, payload.new_password)
+
+
+@users.post("/{user_id}/mfa/reset", dependencies=_USER_ADMIN, status_code=status.HTTP_204_NO_CONTENT, responses={**AUTHED, **errors(404)})
+def reset_mfa(user_id: uuid.UUID, principal: CurrentPrincipal, db: DbSession) -> None:
+    """
+    Admin only. For staff who lost their phone: removes their authenticator and recovery codes and signs them out
+    everywhere. If their role is in MFA_REQUIRED_ROLES, their next login returns `mfa_setup_required` so they must
+    enroll again, and they get an in-app notification (`kind: MFA_RESET`) they see once they sign in. When MFA_MODE=totp
+    the admin must send a current `X-Step-Up-Code`, as for reset-password.
+    `403 mfa_reset_self` when targeting yourself (use POST /auth/mfa/disable).
+    """
+    admin_service.reset_mfa(db, principal.user, user_id)

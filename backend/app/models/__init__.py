@@ -24,7 +24,14 @@ from app.models.organization import Station, User
 from app.models.reporting import ItemCategory, ReportJob, ReportSchedule
 from app.models.public import OtpChallenge, PublicInformationItem, PublicSighting, PushDeviceToken
 from app.models.retention import LegalHold, RetentionRun
-from app.models.security import IdempotencyKey, LoginAttempt, MfaLoginChallenge, PasswordResetToken, RefreshToken
+from app.models.security import (
+    IdempotencyKey,
+    LoginAttempt,
+    MfaLoginChallenge,
+    MfaRecoveryCode,
+    PasswordResetToken,
+    RefreshToken,
+)
 from app.models.sync import AttachmentUploadSession, SyncDeliveredCase, SyncDevice, SyncTombstone
 from app.models.workflow import (
     CaseAssignment,
@@ -70,6 +77,7 @@ __all__ = [
     "LoginAttempt",
     "LostItemDetails",
     "MfaLoginChallenge",
+    "MfaRecoveryCode",
     "MissingPersonDetails",
     "Notification",
     "OtpChallenge",

@@ -65,5 +65,9 @@ class User(TimestampMixin, Base):
     station: Mapped[Station | None] = relationship(back_populates="users")
 
     @property
+    def mfa_enabled(self) -> bool:
+        return bool(self.totp_enabled)
+
+    @property
     def role_label(self) -> str:
         return role_label(self.role)

@@ -66,9 +66,35 @@ class MfaChallengeResponse(StrictModel):
     challenge_expires_in: int = Field(description="Seconds until the challenge expires")
 
 
+class MfaSetupRequiredResponse(StrictModel):
+    """
+    Login answer for staff whose role requires MFA but who have not set it up. No session exists yet. The
+    setup token is a limited bearer token: it works only on POST /auth/mfa/enroll and POST /auth/mfa/confirm.
+    """
+
+    mfa_setup_required: Literal[True] = True
+    setup_token: str = Field(description="Send as `Authorization: Bearer` to /auth/mfa/enroll and /auth/mfa/confirm only")
+    message: str = "MFA setup required."
+    setup_token_expires_in: int = Field(description="Seconds until the setup token expires")
+
+
 class MfaVerifyLoginRequest(StrictModel):
     challenge_token: str = Field(min_length=1, max_length=256)
-    mfa_code: str = Field(pattern=r"^[0-9]{6}$", description="Current 6-digit code from the authenticator app")
+    mfa_code: str | None = Field(
+        None, pattern=r"^[0-9]{6}$", description="Current 6-digit code from the authenticator app"
+    )
+    recovery_code: str | None = Field(
+        None,
+        min_length=10,
+        max_length=16,
+        description="One of the single-use recovery codes from MFA setup, e.g. ABCDE-FGH23. Use instead of mfa_code.",
+    )
+
+    @model_validator(mode="after")
+    def _exactly_one_code(self):
+        if (self.mfa_code is None) == (self.recovery_code is None):
+            raise ValueError("send exactly one of mfa_code or recovery_code")
+        return self
 
 
 class ChangePasswordRequest(StrictModel):
@@ -78,17 +104,58 @@ class ChangePasswordRequest(StrictModel):
 
 class MeResponse(UserRead):
     permissions: list[str]
-    mfa_enabled: bool = Field(False, description="True when sign-in requires an authenticator code")
+    mfa_recovery_codes_remaining: int | None = Field(
+        None,
+        description=(
+            "Unused recovery codes left. Null when MFA is off; 0 means MFA is on but no backup codes remain, "
+            "so the user should generate new ones."
+        ),
+    )
 
 
 class MfaEnrollResponse(StrictModel):
     secret: str = Field(min_length=16, max_length=64)
+    otpauth_uri: str = Field(description="Render this as a QR code for an authenticator app.")
     digits: int = 6
     period_seconds: int = 30
 
 
 class MfaConfirmRequest(StrictModel):
     code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+class MfaConfirmResponse(StrictModel):
+    recovery_codes: list[str] = Field(
+        description="Single-use backup codes. Shown this once and never again; the user must store them."
+    )
+    access_token: str | None = Field(
+        None, description="Only when called with the limited setup token: the user is signed in as if login finished"
+    )
+    refresh_token: str | None = None
+    token_type: str | None = None
+    expires_in: int | None = None
+
+
+class MfaRecoveryCodesResponse(StrictModel):
+    recovery_codes: list[str] = Field(
+        description="The new single-use backup codes. Shown this once; every previous code stops working."
+    )
+
+
+class MfaRegenerateRecoveryCodesRequest(StrictModel):
+    code: str = Field(pattern=r"^[0-9]{6}$", description="Current authenticator code. A recovery code is not accepted.")
+
+
+class MfaDisableRequest(StrictModel):
+    password: str = Field(min_length=1, max_length=128)
+    code: str | None = Field(None, pattern=r"^[0-9]{6}$", description="Current authenticator code")
+    recovery_code: str | None = Field(None, min_length=10, max_length=16)
+
+    @model_validator(mode="after")
+    def _exactly_one_code(self):
+        if (self.code is None) == (self.recovery_code is None):
+            raise ValueError("send exactly one of code or recovery_code")
+        return self
 
 
 class ForgotPasswordRequest(StrictModel):

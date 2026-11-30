@@ -45,6 +45,24 @@ def create_admin(args: argparse.Namespace) -> int:
     return 0
 
 
+def reset_mfa(args: argparse.Namespace) -> int:
+    """Break-glass for the last administrator who lost their authenticator. Audited with no actor (CLI)."""
+    from app.auth.mfa import admin_reset_mfa
+    from app.auth.service import revoke_all_sessions
+
+    username = args.username.strip().lower()
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.username == username).with_for_update())
+        if user is None:
+            print(f"error: no user {username!r}", file=sys.stderr)
+            return 1
+        admin_reset_mfa(db, None, user)
+        revoke_all_sessions(db, user, "mfa_reset")
+        db.commit()
+    print(f"MFA cleared for {username}; all sessions revoked")
+    return 0
+
+
 def ensure_bucket(_: argparse.Namespace) -> int:
     get_storage().ensure_bucket()
     print(f"Bucket {get_storage().bucket!r} is ready and private")
@@ -447,6 +465,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--full-name", required=True)
     p.add_argument("--email")
     p.set_defaults(func=create_admin)
+
+    p = sub.add_parser("reset-mfa", help="Clear a user's MFA and sessions (break-glass when no administrator can)")
+    p.add_argument("--username", required=True)
+    p.set_defaults(func=reset_mfa)
 
     p = sub.add_parser("ensure-bucket", help="Create the private media bucket if it does not exist")
     p.set_defaults(func=ensure_bucket)

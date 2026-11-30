@@ -60,6 +60,9 @@ SENSITIVE_KEYS = frozenset(
         "assistant_llm_api_key",
         "challenge_token",
         "mfa_code",
+        "recovery_code",
+        "recovery_codes",
+        "setup_token",
         "totp_secret_ciphertext",
     }
 )
@@ -72,6 +75,14 @@ class AuditAction(StrEnum):
     MFA_CHALLENGE_ISSUED = "MFA_CHALLENGE_ISSUED"
     MFA_LOGIN_FAILED = "MFA_LOGIN_FAILED"
     MFA_CHALLENGE_BURNED = "MFA_CHALLENGE_BURNED"
+    MFA_SETUP_REQUIRED = "MFA_SETUP_REQUIRED"
+    MFA_ENROLL_STARTED = "MFA_ENROLL_STARTED"
+    MFA_ENABLED = "MFA_ENABLED"
+    MFA_DISABLED = "MFA_DISABLED"
+    MFA_RESET = "MFA_RESET"
+    MFA_RECOVERY_CODE_USED = "MFA_RECOVERY_CODE_USED"
+    MFA_RECOVERY_CODES_REGENERATED = "MFA_RECOVERY_CODES_REGENERATED"
+    ACCOUNT_LOCKED = "ACCOUNT_LOCKED"
     TOKEN_REUSE_DETECTED = "TOKEN_REUSE_DETECTED"
     PASSWORD_CHANGED = "PASSWORD_CHANGED"
     PASSWORD_RESET = "PASSWORD_RESET"

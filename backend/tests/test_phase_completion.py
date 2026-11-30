@@ -104,9 +104,8 @@ def test_totp_step_up_gates_privileged_password_reset(client, actors, monkeypatc
     enrolled = client.post(f"{API}/auth/mfa/enroll", headers=actors.admin.headers)
     assert enrolled.status_code == 200, enrolled.text
     secret = decode_secret(enrolled.json()["secret"])
-    assert client.post(
-        f"{API}/auth/mfa/confirm", json={"code": totp(secret)}, headers=actors.admin.headers,
-    ).status_code == 204
+    confirmed = client.post(f"{API}/auth/mfa/confirm", json={"code": totp(secret)}, headers=actors.admin.headers)
+    assert confirmed.status_code == 200 and confirmed.json()["recovery_codes"]
     payload = {"new_password": "Narmada#Bridge2027!"}
     blocked = client.post(
         f"{API}/users/{actors.helpdesk.id}/reset-password", json=payload, headers=actors.admin.headers,

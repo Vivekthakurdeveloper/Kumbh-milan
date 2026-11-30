@@ -116,7 +116,7 @@
           "Authentication"
         ],
         "summary": "Login",
-        "description": "Step 1 of sign-in. Exchange username and password for a 15-minute access token and a rotating refresh token.\n\nWhen the account has MFA enabled, no tokens and no session are issued. The answer is instead\n`{\"mfa_required\": true, \"challenge_token\", \"message\", \"challenge_expires_in\"}`: show the 6-digit code input\nand call POST /auth/mfa/verify-login (step 2) with the challenge token. A wrong password gives the same\n`401 invalid_credentials` whether or not the account exists or uses MFA.",
+        "description": "Step 1 of sign-in. Exchange username and password for a 15-minute access token and a rotating refresh token.\n\nWhen the account has MFA enabled, no tokens and no session are issued. The answer is instead\n`{\"mfa_required\": true, \"challenge_token\", \"message\", \"challenge_expires_in\"}`: show the 6-digit code input\nand call POST /auth/mfa/verify-login (step 2) with the challenge token. A wrong password gives the same\n`401 invalid_credentials` whether or not the account exists or uses MFA.\n\nMFA is for staff only: PUBLIC accounts never get `mfa_required` or `mfa_setup_required`. When MFA_MODE=totp\nand the role is in MFA_REQUIRED_ROLES but the account has no MFA, the answer is\n`{\"mfa_setup_required\": true, \"setup_token\", \"message\", \"setup_token_expires_in\"}`. Send the setup token\nto POST /auth/mfa/enroll and POST /auth/mfa/confirm; it is rejected everywhere else.",
         "operationId": "login_api_v1_auth_login_post",
         "requestBody": {
           "content": {
@@ -130,7 +130,7 @@
         },
         "responses": {
           "200": {
-            "description": "Either the token pair (MFA not enabled) or an MFA challenge (MFA enabled). Tell them apart by `mfa_required`.",
+            "description": "The token pair (signed in), an MFA challenge (`mfa_required`: the account has MFA), or `mfa_setup_required` (staff role that must set up MFA first). Tell them apart by those keys.",
             "content": {
               "application/json": {
                 "schema": {
@@ -140,6 +140,9 @@
                     },
                     {
                       "$ref": "#/components/schemas/MfaChallengeResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/MfaSetupRequiredResponse"
                     }
                   ],
                   "title": "Response Login Api V1 Auth Login Post"
@@ -152,6 +155,15 @@
                       "refresh_token": "6f1c...e2.Q0xJRU5U...",
                       "token_type": "bearer",
                       "expires_in": 900
+                    }
+                  },
+                  "mfa_setup_required": {
+                    "summary": "Staff role requires MFA and none is set up: enroll first",
+                    "value": {
+                      "mfa_setup_required": true,
+                      "setup_token": "eyJhbGciOiJIUzI1NiIs...",
+                      "message": "MFA setup required.",
+                      "setup_token_expires_in": 900
                     }
                   },
                   "mfa_required": {
@@ -205,8 +217,8 @@
         "tags": [
           "Authentication"
         ],
-        "summary": "Step 2 of sign-in for MFA accounts: exchange the challenge and a 6-digit code for tokens",
-        "description": "Completes sign-in after POST /auth/login answered `mfa_required: true`. Returns the same token pair as a\nnormal login. No bearer token is needed or accepted here.\n\n- `401 mfa_code_invalid`: wrong code (or a code already used); retry with the next code.\n- `401 mfa_challenge_expired` / `401 mfa_challenge_invalid`: the challenge is expired, already used, or\n  superseded by a newer login; sign in again.\n- `429 mfa_attempts_exceeded`: too many wrong codes for this challenge (default 5); sign in again.\n- `429 account_temporarily_locked`: wrong codes count toward the same lockout as wrong passwords.\n- `429 too_many_requests`: per-IP rate limit, with `Retry-After`.\n\nThe challenge is single-use and lasts `MFA_LOGIN_CHALLENGE_TTL_SECONDS` (default 300).",
+        "summary": "Step 2 of sign-in for MFA accounts: exchange the challenge and a 6-digit code (or recovery code) for tokens",
+        "description": "Completes sign-in after POST /auth/login answered `mfa_required: true`. Returns the same token pair as a\nnormal login. No bearer token is needed or accepted here. Send exactly one of `mfa_code` (6 digits) or\n`recovery_code` (a single-use backup code from MFA setup; each works once).\n\n- `401 mfa_code_invalid`: wrong code (or a code already used); retry with the next code.\n- `401 mfa_challenge_expired` / `401 mfa_challenge_invalid`: the challenge is expired, already used, or\n  superseded by a newer login; sign in again.\n- `429 mfa_attempts_exceeded`: too many wrong codes for this challenge (default 5); sign in again.\n- `429 account_temporarily_locked`: wrong codes count toward the same lockout as wrong passwords.\n- `429 too_many_requests`: per-IP rate limit, with `Retry-After`.\n\nThe challenge is single-use and lasts `MFA_LOGIN_CHALLENGE_TTL_SECONDS` (default 300).",
         "operationId": "verify_mfa_login_api_v1_auth_mfa_verify_login_post",
         "requestBody": {
           "content": {
@@ -360,7 +372,7 @@
           "Authentication"
         ],
         "summary": "Enroll Mfa",
-        "description": "Start TOTP enrollment (profile screen). The secret is returned once: show it as a QR code /\n`otpauth://totp/...?secret=...&digits=6&period=30` for an authenticator app. Disabled (`409 mfa_disabled`)\nunless MFA_MODE=totp; `409 mfa_already_enabled` once enabled.",
+        "description": "Start TOTP enrollment (profile screen, or forced setup after `mfa_setup_required`). Accepts a normal access\ntoken or the limited setup token. The secret and a ready-made `otpauth_uri` are returned once: render\n`otpauth_uri` as a QR code for an authenticator app. Staff only (`403 mfa_not_available_for_role` / `403\npermission_denied` for PUBLIC). Disabled (`409 mfa_disabled`) unless MFA_MODE=totp; `409\nmfa_already_enabled` once enabled.",
         "operationId": "enroll_mfa_api_v1_auth_mfa_enroll_post",
         "responses": {
           "200": {
@@ -375,6 +387,16 @@
           },
           "401": {
             "description": "Missing, expired, or revoked credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated but not permitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -407,7 +429,7 @@
           "Authentication"
         ],
         "summary": "Confirm Mfa",
-        "description": "Enable TOTP after the caller proves the current code (`422 mfa_code_invalid` otherwise). From then on\nPOST /auth/login answers `mfa_required: true` and sign-in needs POST /auth/mfa/verify-login. Every other\nsession of this user is signed out; the calling session stays signed in. This is not phishing-resistant MFA.",
+        "description": "Enable TOTP after the caller proves the current code (`422 mfa_code_invalid` otherwise). Returns\n`recovery_codes` once: single-use backup codes the user must save; they are not retrievable later. From then\non POST /auth/login answers `mfa_required: true` and sign-in needs POST /auth/mfa/verify-login. Every other\nsession of this user is signed out; the calling session stays signed in.\n\nCalled with the limited setup token, the user has no session yet, so the response also carries\n`access_token`, `refresh_token`, `token_type` and `expires_in`: they are signed in. This is not\nphishing-resistant MFA.",
         "operationId": "confirm_mfa_api_v1_auth_mfa_confirm_post",
         "requestBody": {
           "content": {
@@ -420,11 +442,175 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MfaConfirmResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, expired, or revoked credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated but not permitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicts with the current state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/mfa/recovery-codes": {
+      "post": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Regenerate Recovery Codes",
+        "description": "Replace your recovery codes with a fresh set. Needs a current authenticator code (`422 mfa_code_invalid`\notherwise); a recovery code is not accepted, so one stolen backup code cannot wipe the others. The previous\ncodes stop working immediately. `409 mfa_not_enabled` when MFA is off. The new codes are returned once.",
+        "operationId": "regenerate_recovery_codes_api_v1_auth_mfa_recovery_codes_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MfaRegenerateRecoveryCodesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MfaRecoveryCodesResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, expired, or revoked credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated but not permitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicts with the current state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/mfa/disable": {
+      "post": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Disable Mfa",
+        "description": "Turn MFA off for your own account. Needs your password plus a current authenticator `code` (or a\n`recovery_code`). `403 mfa_required_for_role` for roles in MFA_REQUIRED_ROLES (an admin must reset those);\n`409 mfa_not_enabled`; `422 invalid_current_password` / `422 mfa_code_invalid`. Your other sessions are\nsigned out.",
+        "operationId": "disable_mfa_api_v1_auth_mfa_disable_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MfaDisableRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
           "204": {
             "description": "Successful Response"
           },
           "401": {
             "description": "Missing, expired, or revoked credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated but not permitted",
             "content": {
               "application/json": {
                 "schema": {
@@ -1587,6 +1773,88 @@
             }
           }
         },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Missing, expired, or revoked credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated but not permitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited or temporarily locked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found or outside your authorised scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/users/{user_id}/mfa/reset": {
+      "post": {
+        "tags": [
+          "Users"
+        ],
+        "summary": "Reset Mfa",
+        "description": "Admin only. For staff who lost their phone: removes their authenticator and recovery codes and signs them out\neverywhere. If their role is in MFA_REQUIRED_ROLES, their next login returns `mfa_setup_required` so they must\nenroll again, and they get an in-app notification (`kind: MFA_RESET`) they see once they sign in. When MFA_MODE=totp\nthe admin must send a current `X-Step-Up-Code`, as for reset-password.\n`403 mfa_reset_self` when targeting yourself (use POST /auth/mfa/disable).",
+        "operationId": "reset_mfa_api_v1_users__user_id__mfa_reset_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "User Id"
+            }
+          }
+        ],
         "responses": {
           "204": {
             "description": "Successful Response"
@@ -31242,6 +31510,12 @@
             "type": "boolean",
             "title": "Is Active"
           },
+          "mfa_enabled": {
+            "type": "boolean",
+            "title": "Mfa Enabled",
+            "description": "True when this account signs in with an authenticator code",
+            "default": false
+          },
           "last_login_at": {
             "anyOf": [
               {
@@ -31271,11 +31545,17 @@
             "type": "array",
             "title": "Permissions"
           },
-          "mfa_enabled": {
-            "type": "boolean",
-            "title": "Mfa Enabled",
-            "description": "True when sign-in requires an authenticator code",
-            "default": false
+          "mfa_recovery_codes_remaining": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mfa Recovery Codes Remaining",
+            "description": "Unused recovery codes left. Null when MFA is off; 0 means MFA is on but no backup codes remain, so the user should generate new ones."
           }
         },
         "type": "object",
@@ -31413,6 +31693,111 @@
         ],
         "title": "MfaConfirmRequest"
       },
+      "MfaConfirmResponse": {
+        "properties": {
+          "recovery_codes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Recovery Codes",
+            "description": "Single-use backup codes. Shown this once and never again; the user must store them."
+          },
+          "access_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Access Token",
+            "description": "Only when called with the limited setup token: the user is signed in as if login finished"
+          },
+          "refresh_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refresh Token"
+          },
+          "token_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Token Type"
+          },
+          "expires_in": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires In"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "recovery_codes"
+        ],
+        "title": "MfaConfirmResponse"
+      },
+      "MfaDisableRequest": {
+        "properties": {
+          "password": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Password"
+          },
+          "code": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9]{6}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code",
+            "description": "Current authenticator code"
+          },
+          "recovery_code": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16,
+                "minLength": 10
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recovery Code"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "password"
+        ],
+        "title": "MfaDisableRequest"
+      },
       "MfaEnrollResponse": {
         "properties": {
           "secret": {
@@ -31420,6 +31805,11 @@
             "maxLength": 64,
             "minLength": 16,
             "title": "Secret"
+          },
+          "otpauth_uri": {
+            "type": "string",
+            "title": "Otpauth Uri",
+            "description": "Render this as a QR code for an authenticator app."
           },
           "digits": {
             "type": "integer",
@@ -31435,9 +31825,77 @@
         "additionalProperties": false,
         "type": "object",
         "required": [
-          "secret"
+          "secret",
+          "otpauth_uri"
         ],
         "title": "MfaEnrollResponse"
+      },
+      "MfaRecoveryCodesResponse": {
+        "properties": {
+          "recovery_codes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Recovery Codes",
+            "description": "The new single-use backup codes. Shown this once; every previous code stops working."
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "recovery_codes"
+        ],
+        "title": "MfaRecoveryCodesResponse"
+      },
+      "MfaRegenerateRecoveryCodesRequest": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "pattern": "^[0-9]{6}$",
+            "title": "Code",
+            "description": "Current authenticator code. A recovery code is not accepted."
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "title": "MfaRegenerateRecoveryCodesRequest"
+      },
+      "MfaSetupRequiredResponse": {
+        "properties": {
+          "mfa_setup_required": {
+            "type": "boolean",
+            "const": true,
+            "title": "Mfa Setup Required",
+            "default": true
+          },
+          "setup_token": {
+            "type": "string",
+            "title": "Setup Token",
+            "description": "Send as `Authorization: Bearer` to /auth/mfa/enroll and /auth/mfa/confirm only"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "default": "MFA setup required."
+          },
+          "setup_token_expires_in": {
+            "type": "integer",
+            "title": "Setup Token Expires In",
+            "description": "Seconds until the setup token expires"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "setup_token",
+          "setup_token_expires_in"
+        ],
+        "title": "MfaSetupRequiredResponse",
+        "description": "Login answer for staff whose role requires MFA but who have not set it up. No session exists yet. The\nsetup token is a limited bearer token: it works only on POST /auth/mfa/enroll and POST /auth/mfa/confirm."
       },
       "MfaVerifyLoginRequest": {
         "properties": {
@@ -31448,17 +31906,37 @@
             "title": "Challenge Token"
           },
           "mfa_code": {
-            "type": "string",
-            "pattern": "^[0-9]{6}$",
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9]{6}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Mfa Code",
             "description": "Current 6-digit code from the authenticator app"
+          },
+          "recovery_code": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16,
+                "minLength": 10
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recovery Code",
+            "description": "One of the single-use recovery codes from MFA setup, e.g. ABCDE-FGH23. Use instead of mfa_code."
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": [
-          "challenge_token",
-          "mfa_code"
+          "challenge_token"
         ],
         "title": "MfaVerifyLoginRequest"
       },
@@ -35246,7 +35724,8 @@
           "GRIEVANCE_ASSIGNED",
           "GRIEVANCE_ESCALATED",
           "REPORT_READY",
-          "CHAT_HANDOFF"
+          "CHAT_HANDOFF",
+          "MFA_RESET"
         ],
         "title": "StaffNotificationKind"
       },
@@ -36538,6 +37017,12 @@
           "is_active": {
             "type": "boolean",
             "title": "Is Active"
+          },
+          "mfa_enabled": {
+            "type": "boolean",
+            "title": "Mfa Enabled",
+            "description": "True when this account signs in with an authenticator code",
+            "default": false
           },
           "last_login_at": {
             "anyOf": [

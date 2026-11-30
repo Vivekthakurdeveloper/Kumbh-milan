@@ -3,7 +3,7 @@ from fastapi import APIRouter, BackgroundTasks, Request, status
 from app.api.v1.responses import AUTHED, errors
 from app.auth import mfa, password_reset
 from app.auth import service as auth_service
-from app.auth.dependencies import CurrentPrincipal, DbSession
+from app.auth.dependencies import CurrentPrincipal, DbSession, MfaEnrollmentCaller
 from app.auth.permissions import ROLE_PERMISSIONS
 from app.config import get_settings
 from app.models.enums import Role
@@ -16,7 +16,12 @@ from app.schemas.auth import (
     MeResponse,
     MfaChallengeResponse,
     MfaConfirmRequest,
+    MfaConfirmResponse,
+    MfaDisableRequest,
     MfaEnrollResponse,
+    MfaRecoveryCodesResponse,
+    MfaRegenerateRecoveryCodesRequest,
+    MfaSetupRequiredResponse,
     MfaVerifyLoginRequest,
     RefreshRequest,
     RegisterRequest,
@@ -61,12 +66,12 @@ def register(payload: RegisterRequest, request: Request, db: DbSession) -> Token
 
 @router.post(
     "/login",
-    response_model=TokenResponse | MfaChallengeResponse,
+    response_model=TokenResponse | MfaChallengeResponse | MfaSetupRequiredResponse,
     responses={
         200: {
             "description": (
-                "Either the token pair (MFA not enabled) or an MFA challenge (MFA enabled). "
-                "Tell them apart by `mfa_required`."
+                "The token pair (signed in), an MFA challenge (`mfa_required`: the account has MFA), or "
+                "`mfa_setup_required` (staff role that must set up MFA first). Tell them apart by those keys."
             ),
             "content": {
                 "application/json": {
@@ -78,6 +83,15 @@ def register(payload: RegisterRequest, request: Request, db: DbSession) -> Token
                                 "refresh_token": "6f1c...e2.Q0xJRU5U...",
                                 "token_type": "bearer",
                                 "expires_in": 900,
+                            },
+                        },
+                        "mfa_setup_required": {
+                            "summary": "Staff role requires MFA and none is set up: enroll first",
+                            "value": {
+                                "mfa_setup_required": True,
+                                "setup_token": "eyJhbGciOiJIUzI1NiIs...",
+                                "message": "MFA setup required.",
+                                "setup_token_expires_in": 900,
                             },
                         },
                         "mfa_required": {
@@ -96,7 +110,9 @@ def register(payload: RegisterRequest, request: Request, db: DbSession) -> Token
         **errors(401, 422, 429),
     },
 )
-def login(payload: LoginRequest, request: Request, db: DbSession) -> TokenResponse | MfaChallengeResponse:
+def login(
+    payload: LoginRequest, request: Request, db: DbSession
+) -> TokenResponse | MfaChallengeResponse | MfaSetupRequiredResponse:
     """
     Step 1 of sign-in. Exchange username and password for a 15-minute access token and a rotating refresh token.
 
@@ -104,12 +120,19 @@ def login(payload: LoginRequest, request: Request, db: DbSession) -> TokenRespon
     `{"mfa_required": true, "challenge_token", "message", "challenge_expires_in"}`: show the 6-digit code input
     and call POST /auth/mfa/verify-login (step 2) with the challenge token. A wrong password gives the same
     `401 invalid_credentials` whether or not the account exists or uses MFA.
+
+    MFA is for staff only: PUBLIC accounts never get `mfa_required` or `mfa_setup_required`. When MFA_MODE=totp
+    and the role is in MFA_REQUIRED_ROLES but the account has no MFA, the answer is
+    `{"mfa_setup_required": true, "setup_token", "message", "setup_token_expires_in"}`. Send the setup token
+    to POST /auth/mfa/enroll and POST /auth/mfa/confirm; it is rejected everywhere else.
     """
     result = auth_service.login(
         db, username=payload.username, password=payload.password, user_agent=request.headers.get("user-agent")
     )
     if isinstance(result, auth_service.MfaChallenge):
         return MfaChallengeResponse(challenge_token=result.challenge_token, challenge_expires_in=result.expires_in)
+    if isinstance(result, auth_service.MfaSetupRequired):
+        return MfaSetupRequiredResponse(setup_token=result.setup_token, setup_token_expires_in=result.expires_in)
     return _tokens(result)
 
 
@@ -117,12 +140,13 @@ def login(payload: LoginRequest, request: Request, db: DbSession) -> TokenRespon
     "/mfa/verify-login",
     response_model=TokenResponse,
     responses=errors(401, 422, 429, 503),
-    summary="Step 2 of sign-in for MFA accounts: exchange the challenge and a 6-digit code for tokens",
+    summary="Step 2 of sign-in for MFA accounts: exchange the challenge and a 6-digit code (or recovery code) for tokens",
 )
 def verify_mfa_login(payload: MfaVerifyLoginRequest, request: Request, db: DbSession) -> TokenResponse:
     """
     Completes sign-in after POST /auth/login answered `mfa_required: true`. Returns the same token pair as a
-    normal login. No bearer token is needed or accepted here.
+    normal login. No bearer token is needed or accepted here. Send exactly one of `mfa_code` (6 digits) or
+    `recovery_code` (a single-use backup code from MFA setup; each works once).
 
     - `401 mfa_code_invalid`: wrong code (or a code already used); retry with the next code.
     - `401 mfa_challenge_expired` / `401 mfa_challenge_invalid`: the challenge is expired, already used, or
@@ -134,7 +158,7 @@ def verify_mfa_login(payload: MfaVerifyLoginRequest, request: Request, db: DbSes
     The challenge is single-use and lasts `MFA_LOGIN_CHALLENGE_TTL_SECONDS` (default 300).
     """
     pair = auth_service.verify_mfa_login(
-        db, challenge_token=payload.challenge_token, code=payload.mfa_code,
+        db, challenge_token=payload.challenge_token, code=payload.mfa_code, recovery_code=payload.recovery_code,
         user_agent=request.headers.get("user-agent"),
     )
     return _tokens(pair)
@@ -152,33 +176,79 @@ def logout(principal: CurrentPrincipal, db: DbSession) -> None:
     auth_service.logout(db, user=principal.user, session_id=principal.session_id)
 
 
-@router.post("/mfa/enroll", response_model=MfaEnrollResponse, responses=errors(401, 409))
-def enroll_mfa(principal: CurrentPrincipal, db: DbSession) -> MfaEnrollResponse:
+@router.post("/mfa/enroll", response_model=MfaEnrollResponse, responses=errors(401, 403, 409))
+def enroll_mfa(caller: MfaEnrollmentCaller, db: DbSession) -> MfaEnrollResponse:
     """
-    Start TOTP enrollment (profile screen). The secret is returned once: show it as a QR code /
-    `otpauth://totp/...?secret=...&digits=6&period=30` for an authenticator app. Disabled (`409 mfa_disabled`)
-    unless MFA_MODE=totp; `409 mfa_already_enabled` once enabled.
+    Start TOTP enrollment (profile screen, or forced setup after `mfa_setup_required`). Accepts a normal access
+    token or the limited setup token. The secret and a ready-made `otpauth_uri` are returned once: render
+    `otpauth_uri` as a QR code for an authenticator app. Staff only (`403 mfa_not_available_for_role` / `403
+    permission_denied` for PUBLIC). Disabled (`409 mfa_disabled`) unless MFA_MODE=totp; `409
+    mfa_already_enabled` once enabled.
     """
-    return MfaEnrollResponse(secret=mfa.begin_enrollment(db, principal.user))
+    secret = mfa.begin_enrollment(db, caller.user)
+    return MfaEnrollResponse(secret=secret, otpauth_uri=mfa.otpauth_uri(caller.user.username, secret))
 
 
-@router.post("/mfa/confirm", status_code=status.HTTP_204_NO_CONTENT, responses=errors(401, 409, 422))
-def confirm_mfa(payload: MfaConfirmRequest, principal: CurrentPrincipal, db: DbSession) -> None:
+@router.post("/mfa/confirm", response_model=MfaConfirmResponse, responses=errors(401, 403, 409, 422))
+def confirm_mfa(
+    payload: MfaConfirmRequest, request: Request, caller: MfaEnrollmentCaller, db: DbSession
+) -> MfaConfirmResponse:
     """
-    Enable TOTP after the caller proves the current code (`422 mfa_code_invalid` otherwise). From then on
-    POST /auth/login answers `mfa_required: true` and sign-in needs POST /auth/mfa/verify-login. Every other
-    session of this user is signed out; the calling session stays signed in. This is not phishing-resistant MFA.
+    Enable TOTP after the caller proves the current code (`422 mfa_code_invalid` otherwise). Returns
+    `recovery_codes` once: single-use backup codes the user must save; they are not retrievable later. From then
+    on POST /auth/login answers `mfa_required: true` and sign-in needs POST /auth/mfa/verify-login. Every other
+    session of this user is signed out; the calling session stays signed in.
+
+    Called with the limited setup token, the user has no session yet, so the response also carries
+    `access_token`, `refresh_token`, `token_type` and `expires_in`: they are signed in. This is not
+    phishing-resistant MFA.
     """
-    mfa.confirm_enrollment(db, principal.user, payload.code, keep_session_id=principal.session_id)
+    codes = mfa.confirm_enrollment(db, caller.user, payload.code, keep_session_id=caller.session_id)
+    if caller.session_id is not None:
+        return MfaConfirmResponse(recovery_codes=codes)
+    pair = auth_service.open_session_after_mfa_setup(db, caller.user, user_agent=request.headers.get("user-agent"))
+    db.commit()
+    return MfaConfirmResponse(
+        recovery_codes=codes, access_token=pair.access_token, refresh_token=pair.refresh_token,
+        token_type="bearer", expires_in=pair.expires_in,
+    )
+
+
+@router.post(
+    "/mfa/recovery-codes", response_model=MfaRecoveryCodesResponse, responses=errors(401, 403, 409, 422)
+)
+def regenerate_recovery_codes(
+    payload: MfaRegenerateRecoveryCodesRequest, principal: CurrentPrincipal, db: DbSession
+) -> MfaRecoveryCodesResponse:
+    """
+    Replace your recovery codes with a fresh set. Needs a current authenticator code (`422 mfa_code_invalid`
+    otherwise); a recovery code is not accepted, so one stolen backup code cannot wipe the others. The previous
+    codes stop working immediately. `409 mfa_not_enabled` when MFA is off. The new codes are returned once.
+    """
+    return MfaRecoveryCodesResponse(recovery_codes=mfa.regenerate_recovery_codes(db, principal.user, payload.code))
+
+
+@router.post("/mfa/disable", status_code=status.HTTP_204_NO_CONTENT, responses=errors(401, 403, 409, 422))
+def disable_mfa(payload: MfaDisableRequest, principal: CurrentPrincipal, db: DbSession) -> None:
+    """
+    Turn MFA off for your own account. Needs your password plus a current authenticator `code` (or a
+    `recovery_code`). `403 mfa_required_for_role` for roles in MFA_REQUIRED_ROLES (an admin must reset those);
+    `409 mfa_not_enabled`; `422 invalid_current_password` / `422 mfa_code_invalid`. Your other sessions are
+    signed out.
+    """
+    mfa.disable_mfa(
+        db, principal.user, password=payload.password, code=payload.code, recovery_code=payload.recovery_code,
+        keep_session_id=principal.session_id,
+    )
 
 
 @router.get("/me", response_model=MeResponse, responses=errors(401))
-def me(principal: CurrentPrincipal) -> MeResponse:
+def me(principal: CurrentPrincipal, db: DbSession) -> MeResponse:
     user = principal.user
     return MeResponse(
         **UserRead.model_validate(user).model_dump(),
         permissions=sorted(p.value for p in ROLE_PERMISSIONS[Role(user.role)]),
-        mfa_enabled=bool(user.totp_enabled),
+        mfa_recovery_codes_remaining=mfa.remaining_recovery_codes(db, user) if user.totp_enabled else None,
     )
 
 

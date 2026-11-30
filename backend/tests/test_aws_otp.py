@@ -130,6 +130,19 @@ def test_sns_errors_are_classified_for_the_retry_policy(error, permanent):
     assert "123" not in str(raised.value)
 
 
+def test_sns_with_no_dlt_registration_sends_on_the_international_route():
+    client = RecordingSns()
+    with _settings(**{**SNS_ON, "aws_sns_entity_id": None, "aws_sns_sender_id": None, "aws_sns_template_ids": {}}):
+        provider = _provider_with(client)
+        provider.send(
+            channel=NotificationChannel.SMS, to="+919826785951", body="Kumbh Setu verification code: 123456.",
+            idempotency_key="k", template=NotificationTemplate.OTP_CODE, locale="en",
+        )
+    attributes = {key: value["StringValue"] for key, value in client.calls[0]["MessageAttributes"].items()}
+    assert attributes == {"AWS.SNS.SMS.SMSType": "Transactional"}
+    assert "EntityId" not in str(client.calls[0])
+
+
 def test_sns_without_dlt_ids_fails_each_send_and_transmits_nothing():
     client = RecordingSns()
     with _settings(**{**SNS_ON, "aws_sns_entity_id": None}):
